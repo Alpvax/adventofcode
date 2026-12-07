@@ -1,0 +1,12 @@
+[package]
+name = "aoc_macros"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0.106"
+quote = "1.0.45"
+syn = { version = "3.0.10", features = ["full"] }
