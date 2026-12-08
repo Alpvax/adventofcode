@@ -1,4 +1,4 @@
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote};
 use syn::{Ident, LitStr, Token, parse::{Parse, ParseStream}};
 use std::path::Path;
@@ -41,9 +41,9 @@ impl PartFilter {
     fn has_p2(&self) -> bool {
         !matches!(self, Self::Part1)
     }
-    fn has_both(&self) -> bool {
-        matches!(self, Self::All | Self::Unspecified)
-    }
+    // fn has_both(&self) -> bool {
+    //     matches!(self, Self::All | Self::Unspecified)
+    // }
     fn is_partial(&self) -> bool {
         matches!(self, Self::Part1 | Self::Part2)
     }
@@ -82,10 +82,12 @@ impl Parse for PartFilter {
 }
 impl Parse for InputOptions {
     fn parse(input: ParseStream) -> syn::Result<Self> {
+        let (input_dir, year, day) = resolve_workspace_input_dir();
         let span = input.span();
         let mut tests = Vec::new();
         let mut has_test_parts = false;
-        let mut parts = [None, None];
+        let mut initial = None;
+        let mut part2 = None;
         let mut error = None::<syn::Error>;
         let mut push_err = |err: syn::Error| {
             if let Some(e) = &mut error {
@@ -131,35 +133,66 @@ impl Parse for InputOptions {
             };
             let entry_span = input.span();
             let mut ident = None::<Ident>;
-            let l = input.lookahead1();
-            if l.peek(Ident) {
+            if input.peek(Ident) {
                 ident = input.parse()?;
+            } else if input.peek(Token![_]) {
+                let _ = input.parse::<Token![_]>()?;
             }
-            let load = if l.peek(Token![:]) {
-                LoadOrLitToken::Load(input.parse().unwrap())
+            let l = input.lookahead1();
+            let (load, s) = if l.peek(Token![:]) {
+                (
+                    LoadOrLitToken::Load(input.parse().unwrap()),
+                    {
+                        let s = match input.parse::<LitStr>() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                push_err(e);
+                                return Err(error.unwrap());
+                            },
+                        };
+                        let mut path = input_dir.join(s.value());
+                            if path.extension().is_none() {
+                            path.set_extension("txt");
+                        }
+                        match path.into_string() {
+                            Ok(path) => LitStr::new(&path, Span::call_site()),
+                            Err(e) => {
+                                push_err(syn::Error::new(span, format!("Could not convert input file path to string! \"{}\"", e.display())));
+                                return Err(error.unwrap());
+                            },
+                        }
+                    }
+                )
             } else if l.peek(Token![=]) {
-                LoadOrLitToken::Lit(input.parse().unwrap())
+                (
+                    LoadOrLitToken::Lit(input.parse().unwrap()),
+                    match input.parse::<LitStr>() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            push_err(e);
+                            return Err(error.unwrap());
+                        },
+                    },
+                )
             } else {
                 push_err(l.error());
                 return Err(error.unwrap());
             };
-            if l.peek(LitStr) {
-                let entry = InputEntry {
-                    attrs,
-                    ident,
-                    s: input.parse()?,
-                    load,
-                    part,
-                };
-                if test {
-                    tests.push(entry);
-                } else if parts[0].is_none() {
-                    parts[0] = Some(entry);
-                } else if parts[1].is_none() {
-                    parts[1] = Some(entry);
-                } else {
-                    push_err(syn::Error::new(entry_span, "Cannot have more than 2 non-test inputs!"));
-                }
+            let entry = InputEntry {
+                attrs,
+                ident,
+                s,
+                load,
+                part,
+            };
+            if test {
+                tests.push(entry);
+            } else if initial.is_none() {
+                initial = Some(entry);
+            } else if part2.is_none() {
+                part2 = Some(entry);
+            } else {
+                push_err(syn::Error::new(entry_span, "Cannot have more than 2 non-test inputs!"));
             }
             // Allow terminating with ',' or ';'
             if l.peek(Token![,]) {
@@ -168,21 +201,34 @@ impl Parse for InputOptions {
                 let _ = input.parse::<Token![,]>();
             }
         }
-        let [initial, part2] = parts;
-        if let Some(initial) = initial {
-            if let Some(e) = error {
-                Err(e)
-            } else {
-                Ok(Self {
-                    tests,
-                    has_test_parts,
-                    initial,
-                    part2,
-                })
+        let initial = match initial {
+            Some(initial) => initial,
+            _ => {
+                let s = match input_dir.join(year).join(format!("{day:02}.txt")).into_string() {
+                    Ok(path) => LitStr::new(&path, Span::call_site()),
+                    Err(e) => {
+                        push_err(syn::Error::new(span, format!("Could not convert input file path to string! \"{}\"", e.display())));
+                        return Err(error.unwrap());
+                    },
+                };
+                InputEntry {
+                    attrs: Vec::new(),
+                    ident: None,
+                    s,
+                    load: LoadOrLitToken::Load(Default::default()),
+                    part: PartFilter::All,
+                }
             }
+        };
+        if let Some(e) = error {
+            Err(e)
         } else {
-            push_err(syn::Error::new(span, "Parsing the path from the file path currently not yet implemented!"));
-            Err(error.unwrap())
+            Ok(Self {
+                tests,
+                has_test_parts,
+                initial,
+                part2,
+            })
         }
     }
 }
@@ -236,23 +282,26 @@ impl ToTokens for InputOptions {
         if let Some(p2) = &self.part2 {
             let p1_name = self.initial.ident.clone().unwrap_or_else(|| syn::parse_quote!(PART1_INPUT));
             let p1_attrs = &self.initial.attrs;
+            let p1_eq = self.initial.load_token();
             let p1_value = self.initial.value();
             let p2_name = p2.ident.clone().unwrap_or_else(|| syn::parse_quote!(PART2_INPUT));
             let p2_attrs = &p2.attrs;
+            let p2_eq = p2.load_token();
             let p2_value = p2.value();
             tokens.extend(quote! {
                 #(#p1_attrs)*
-                const #p1_name: &str = #p1_value;
+                const #p1_name: &str #p1_eq #p1_value;
                 #(#p2_attrs)*
-                const #p2_name: &str = #p2_value;
+                const #p2_name: &str #p2_eq #p2_value;
             });
         } else {
             let name = self.initial.ident.clone().unwrap_or_else(|| syn::parse_quote!(INPUT));
             let attrs = &self.initial.attrs;
+            let eq = self.initial.load_token();
             let value = self.initial.value();
             tokens.extend(quote! {
                 #(#attrs)*
-                const #name: &str = #value;
+                const #name: &str #eq #value;
             });
         }
     }
@@ -277,6 +326,12 @@ impl InputEntry {
             LoadOrLitToken::Lit(_) => s.to_token_stream(),
         }
     }
+    fn load_token(&self) -> Token![=] {
+        match &self.load {
+            LoadOrLitToken::Load(colon) => Token![=](colon.span),
+            LoadOrLitToken::Lit(eq) => *eq,
+        }
+    }
 }
 
 fn resolve_workspace_input_dir() -> (std::path::PathBuf, String, u8) {
@@ -292,74 +347,32 @@ fn resolve_workspace_input_dir() -> (std::path::PathBuf, String, u8) {
             .and_then(std::ffi::OsStr::to_str)
             .expect("invalid year directory")
             .to_string(),
-        std::env::var("CARGO_BIN_NAME").ok()
-            .and_then(|s| s.strip_prefix("day").map(ToOwned::to_owned))
-            .expect("must be called from a binary starting with 'day'")
-            .parse()
-            .expect("binary must end with day number"),
+        if let Ok(s) = std::env::var("CARGO_BIN_NAME") {
+            if let Some(day) = s.strip_prefix("day") {
+                day.parse().expect("binary must end with day number")
+            } else {
+                panic!("must be called from a binary starting with 'day'\nBIN={:?}", std::env::var("CARGO_BIN_NAME"));
+            }
+        } else if let Some(path) = Span::call_site().local_file() {
+            let parts = path.into_iter().take(3).collect::<Vec<_>>();
+            if parts.len() > 2 && parts[0] == "src" && parts[1] == "bin" && let Some(path) = parts[2].to_str() {
+                path.parse().expect("binary must end with day number")
+            } else {
+                panic!("must be called from a binary starting with 'day'\npath=\"{}\"", path.display());
+            }
+        } else if std::env::var_os("RUST_ANALYZER_INTERNALS_DO_NOT_USE").is_some()
+            && std::env::var_os("CARGO_BIN_NAME").is_none()
+        {
+            0
+        } else {
+            panic!("Unable to determine day from current file! Specify the input file path manually\nBIN={:?}\npath={}", std::env::var("CARGO_BIN_NAME"), Span::call_site().file())
+        }
     )
 }
 
 #[proc_macro]
 pub fn aoc_input(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let parsed = syn::parse_macro_input!(input as InputOptions);
-    let (input_dir, year, day) = resolve_workspace_input_dir();
 
-    let mut const_defs = Vec::new();
-    let mut test_entries = Vec::new();
-
-    for entry in parsed.entries {
-        let ident = &entry.ident;
-        let name_str = ident.to_string();
-
-        // Build the RHS expression (`include_str!(...)` or literal string)
-        let value_expr = match entry.source {
-            InputSource::DefaultFile => {
-                let full_path = input_dir.join(&year).join(format!("{day:02}.txt"));
-                let path_str = full_path.to_str().expect("invalid UTF-8 path");
-                quote! { include_str!(#path_str) }
-            }
-            InputSource::CustomFile(rel_lit) => {
-                let full_path = input_dir.join(rel_lit.value());
-                let path_str = full_path.to_str().expect("invalid UTF-8 path");
-                quote! { include_str!(#path_str) }
-            }
-            InputSource::Inline(str_lit) => {
-                quote! { #str_lit }
-            }
-        };
-
-        if entry.is_test {
-            // Test constants are only compiled under `#[cfg(test)]`
-            const_defs.push(quote! {
-                #[cfg(test)]
-                const #ident: &str = #value_expr;
-            });
-            test_entries.push(quote! {
-                (#name_str, #ident)
-            });
-        } else {
-            const_defs.push(quote! {
-                const #ident: &str = #value_expr;
-            });
-        }
-    }
-
-    // Generate `const TESTS: &[(&str, &str)]` if any `#[test]` entries were provided
-    let tests_array = if !test_entries.is_empty() {
-        quote! {
-            #[cfg(test)]
-            const TESTS: &[(&str, &str)] = &[
-                #(#test_entries),*
-            ];
-        }
-    } else {
-        quote! {}
-    };
-
-    quote! {
-        #(#const_defs)*
-        #tests_array
-    }
-    .into()
+    parsed.to_token_stream().into()
 }

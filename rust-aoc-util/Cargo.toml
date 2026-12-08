@@ -1,7 +1,9 @@
 [package]
 name = "rust-aoc-util"
 version = "0.1.0"
-edition = "2024"
+authors.workspace = true
+edition.workspace = true
 
 [dependencies]
+aoc_macros = { path = "./aoc_macros", version = "*" }
 const-str = "1.1.0"

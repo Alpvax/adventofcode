@@ -5,3 +5,6 @@ members = ["rust-aoc-util", "rust-aoc-util/aoc_macros", "2026"]
 [workspace.package]
 edition = "2024"
 authors = ["Alpvax <alpvax+dev@gmail.com>"]
+
+[workspace.dependencies]
+rust-aoc-util = { path="./rust-aoc-util", version = "*" }
